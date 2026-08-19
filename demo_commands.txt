@@ -1,0 +1,4 @@
+printenv
+setenv demo hello
+printenv
+spi_rdc 0x80B00000 0x0 0x40

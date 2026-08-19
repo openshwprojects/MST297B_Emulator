@@ -1,0 +1,62 @@
+# Boots every flash image in the repo under the emulator and requires the UART
+# log to contain the strings a healthy boot produces (see selftest.py).
+#
+# This is the same check selftest.bat runs locally, minus the Windows wrapper:
+# selftest.py is plain Python and the msvcrt path is only reached by
+# run_console.bat's interactive mode, so Linux is the cheaper runner here.
+name: self-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# A newer push supersedes an in-flight run on the same branch; boots are slow
+# and there is no value in finishing a run for a commit nobody is waiting on.
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Pinned deliberately. The emulator leans on specific Unicorn behaviour
+      # (mmio_map, ctl_set_cpu_model, and which CP0 reads fault), so an
+      # unattended upgrade can change the boot outcome without a code change
+      # here. Bump these on purpose, with a run to confirm, not by drift.
+      - name: Install emulator dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install unicorn==2.1.4 capstone==5.0.7
+
+      # The budget in selftest.py is wall-clock, not an instruction count, and
+      # a hosted runner is slower than a desktop: the same boot needs more
+      # seconds to reach the same milestone. It is a ceiling rather than a
+      # fixed duration -- a run that ends early on the known microMIPS fault
+      # stops there regardless -- so a generous value costs nothing on a
+      # healthy boot and only buys headroom on a slow runner.
+      - name: Boot each image and check the UART log
+        run: python -u selftest.py 600 --hitkey
+
+      # The captures are the only way to tell a real regression from a runner
+      # that simply ran out of budget, and the job's own log is truncated for
+      # long boots. Kept on failure too -- especially on failure.
+      - name: Upload UART captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uart-logs
+          path: |
+            selftest_*.log
+            serial.log
+          if-no-files-found: warn
+          retention-days: 14
