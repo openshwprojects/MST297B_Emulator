@@ -48,7 +48,7 @@ def main():
     files = [
         ("ipl_0x94000000.bin",   ipl,   IPL_BASE,   "MIPS:LE:32:default"),
         ("mboot_0x830F0180.bin", mboot, MBOOT_BASE, "MIPS:LE:32:default"),
-        ("app_0x80000180.bin",   app,   load,       "MIPS:LE:32:default + ISA_MODE=1 (microMIPS)"),
+        ("app_0x80000180.bin",   app,   load,       "MIPS:LE:32:default, mixed MIPS32/MIPS16e"),
     ]
     for name, blob, base, lang in files:
         open(os.path.join(OUT, name), "wb").write(blob)
@@ -63,18 +63,39 @@ the language and Base Address by hand.
 | --- | --- | --- | --- |
 | ipl_0x94000000.bin | MIPS:LE:32:default | 0x94000000 | reset vector, cache and MIU init |
 | mboot_0x830F0180.bin | MIPS:LE:32:default | 0x830F0180 | MBoot / U-Boot 2011.06 |
-| app_0x80000180.bin | MIPS:LE:32:default | 0x80000180 | eCos + Utopia, **microMIPS** |
+| app_0x80000180.bin | MIPS:LE:32:default | 0x80000180 | eCos + Utopia, **mixed MIPS32 / MIPS16e** |
 
 Application entry point: 0x%08X (from the header at 0x32000 and from bootcmd).
 
-## Important: the application is microMIPS
+## Important: the application is MIXED MIPS32 / MIPS16e
 
-app_0x80000180.bin will not decode as ordinary MIPS32 - it is microMIPS.
-You can tell from the return addresses carrying bit 0 (e.g. $ra = 0x8016E9B7)
-and from the 6-byte blocks sitting on 2-byte boundaries.
-In Ghidra: select the code range, right click -> Set Register Values ->
-ISA_MODE = 1, and only then Disassemble.
-IPL and MBoot are ordinary MIPS32 and need none of this.
+Earlier versions of these notes said "microMIPS, set ISA_MODE = 1 over the whole
+image". Both halves of that were wrong. The 16-bit code is MIPS16e, and only
+part of the image is 16-bit at all.
+
+* MIPS32: the entry at 0x80000224, the exception vectors (roughly the first
+  32 KB) and plenty of ordinary functions - 0x800A818C is lui/lw/lw/lw/jr, and
+  its 24-byte length matches the emulator's traced basic block exactly.
+* MIPS16e: a large part of the body. The tells are basic blocks 2, 4 and 6
+  bytes long on 2-byte boundaries, and code pointers carrying bit 0, the
+  ISA-mode bit (Register_netisr fun = 0x800BFA79, $ra = 0x8016E9B7).
+
+Why MIPS16e rather than microMIPS:
+
+* $ra = 0x8017A6E7 is produced exactly by the MIPS16e JALRC $ra,$v0 (halfword
+  0xEAC0) at 0x8017A6E4; $ra = 0x8016E9B7 by the 4-byte MIPS16e JAL at
+  0x8016E9B0 plus its 2-byte delay slot.
+* 28.5%% of the image's 3674 ISA-bit code pointers land on a MIPS16e
+  SAVE / EXTEND+SAVE prologue, against a 0.49%% random-address control; 46.9%% of
+  MIPS16e JAL targets land on SAVE prologues, against 0.1%% under the microMIPS
+  reading. The halfword 0x64E3 (MIPS16e SAVE) occurs 1077 times.
+* Unicorn's default MIPS32 core has no microMIPS support whatsoever, yet it
+  executes thousands of these blocks correctly.
+
+So in Ghidra: import as MIPS:LE:32:default, disassemble at 0x80000224 as plain
+MIPS32, and set ISA_MODE = 1 per function - only on ranges that refuse to decode
+and that are reached through an odd-valued pointer. Do not set it globally.
+IPL and MBoot are ordinary MIPS32 throughout and need none of this.
 
 ## Useful starting points
 

@@ -23,13 +23,19 @@ MILESTONES = [
     ("kernel image CRC verified",   b"CRC check success"),
     ("control handed to eCos",      b"Starting application at"),
     ("eCos driver init (Utopia)",   b"UtopiaInit"),
+    ("SPI flash identified",        b"Flash is detected"),
+    ("chip identity accepted",      b"Auth OK"),
+    ("transport-stream front end",  b"<FWTSP> : RASP from TSIF_RASP"),
+    ("MsOS software timers up",     b"Init Software Timer ok"),
+    ("USB host stack reached",      b"Init chip K5AP"),
 ]
 
 
 # Emulator flags that consume the next argument. Listed once so both the
 # budget parser and the pass-through keep them together with their value --
 # otherwise "-bootdelay 3" would be read as a three-second run.
-VALUE_FLAGS = ("-cpu", "-img", "-bootdelay", "-key", "-keyat")
+VALUE_FLAGS = ("-cpu", "-img", "-bootdelay", "-key", "-keyat", "-cmd",
+               "-flashid", "-nullretv")
 
 
 def seconds_from_argv(default=180):
@@ -102,7 +108,8 @@ def run(extra_args, out_name, seconds=None):
     print()
 
     # The emulator streams UART bytes to serial.log as they are produced, so the
-    # capture is usable even though the run ends in the known microMIPS fault.
+    # capture is usable however the run ends -- including the current stop on a
+    # call through an uninitialised driver callback.
     src = os.path.join(HERE, "serial.log")
     log = b""
     if os.path.exists(src):

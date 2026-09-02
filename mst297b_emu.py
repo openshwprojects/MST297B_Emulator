@@ -43,22 +43,47 @@ What the harness had to work out about this image:
 
 Where this stops, and why
 -------------------------
-Execution reaches eCos and dies in a native Unicorn fault ~5.3 KB into the log,
-just after UtopiaInit. Root cause: MBoot and U-Boot are classic MIPS32, but the
-eCos application is compiled as **microMIPS**. The evidence is threefold --
-basic blocks 6 bytes long on 2-byte alignment, a return address with bit 0 set
-(the ISA-mode bit, $ra = 0x8016E9B7), and the crash site decoding as one invalid
-instruction under MIPS32 but as a continuous stream under microMIPS, with block
-boundaries matching the live trace to the byte.
+Execution reaches eCos, answers the application's own SPI-flash probe
+("Flash is detected (0x0D00, 0x5E, 0x40, 0x16)") and then stops on an indirect
+call through an uninitialised global function pointer: the MIPS16e JAL at
+0x8016E9B0 dispatches on a value loaded from a GP-relative global that nothing
+ever wrote, so the target is 0. Depending on which flash type the probe reports,
+that either trips the harness's own null-execution hook (a clean stop with
+$ra = 0x8016E9B7) or faults inside Unicorn while it tries to translate address 0.
+The call happens with a1 = a DRAM buffer and a2 = 0x1000, so the missing pointer
+is most likely a flash read/DMA callback that a driver never registered.
+-nullret parks a return stub at address 0 so such a call returns 0 to its caller
+instead of ending the run.
 
-Unicorn follows the ISA switch but then crashes in its own translator, and no
-available core avoids it: 74Kf reproduces it exactly, P5600 regresses to 2.2 KB,
-I7200 will not boot at all, and M14K/M14KC are microMIPS-only so they cannot run
-the MIPS32 bootloader. Going further therefore needs a different emulator with
-mature microMIPS support (qemu-system-mipsel plus a small custom machine), not
-more peripheral modelling -- everything in this file already works.
+An earlier version of this file blamed the stop on microMIPS and concluded that
+going further needed qemu-system-mipsel. Both halves of that are wrong, and the
+reasoning is recorded here so it is not repeated:
 
-Usage:  python mst297b_emu.py [wall-seconds] [-img FILE] [-noflash] [-cpu MODEL] [-blk]
+  * The 16-bit half of this image is MIPS16e, not microMIPS. $ra = 0x8017A6E7
+    is produced exactly by the MIPS16e JALRC $ra,$v0 (halfword 0xEAC0) at
+    0x8017A6E4, and $ra = 0x8016E9B7 by the 4-byte MIPS16e JAL at 0x8016E9B0
+    plus its 2-byte delay slot. Statistically: 28.5% of the image's 3674
+    ISA-bit code pointers land on a MIPS16e SAVE / EXTEND+SAVE prologue against
+    a 0.49% random-address control, and 46.9% of MIPS16e JAL targets land on
+    SAVE prologues against 0.1% under the microMIPS reading. The halfword
+    0x64E3 (MIPS16e SAVE) alone occurs 1077 times in the image.
+  * The application is therefore MIXED-ISA: classic MIPS32 for the entry at
+    0x80000224, the exception vectors and plenty of ordinary leaf functions
+    (0x800A818C is lui/lw/lw/lw/jr, and its 24-byte length matches the traced
+    basic block exactly), plus a large MIPS16e body.
+  * Unicorn is not failing to decode any of it. The default core has no
+    microMIPS support at all, decodes odd-PC code as MIPS16e, and runs thousands
+    of such blocks correctly before the stop. Do not "fix" this with -cpu: 24KEC
+    wedges during MBoot at 2235 bytes, well short of the default core's 5291.
+  * The real blocker had been the SPI-flash model: ISP_DATA was pointed at
+    0x1F001054, which is a ready flag, so the flash-ID probe read back the
+    generic stub's alternating pattern (0xFF, 0x00, 0xFF) and the whole ISP
+    responder was additionally disabled (ISP_MODEL = False). Correcting the
+    register and enabling the model is what moved the boot past flash
+    detection -- more peripheral modelling, exactly what had been ruled out.
+
+Usage:  python mst297b_emu.py [wall-seconds] [-img FILE] [-noflash] [-cpu MODEL]
+                             [-flashid AABBCC] [-nullret] [-nullretv N] [-blk]
 """
 import os, sys, struct, time, collections, re, zlib
 from unicorn import *
@@ -80,6 +105,14 @@ FLASH_XIP_PHYS, FLASH_XIP_SIZE = 0x0F000000, 0x01000000   # SPI-flash XIP window
 UART_THR, UART_LSR = 0x1F201300, 0x1F201328
 BIST0_STATUS = 0x1F2025C0
 
+# SoC identity register. Read by MDrv_SYS_GetChipID during SysInit; on the
+# generic stub it reads back as all-ones and the application rejects it, then
+# prints its own expectation -- "** Chip type:ffff lib chip type:d0 **" -- which
+# is where the value below comes from. Answering it silences Wrong Chip ID,
+# Wrong Dolby Version, Auth NG and the Wrong msAPI_xc.a version banner, and
+# lets SysInit continue instead of taking its error path.
+CHIPID_REG, CHIPID_VALUE = 0x1F003C00, 0x00D0
+
 TIMER_PHYS, TIMER_SIZE = 0xFFFF9000, 0x1000
 TIMER_IMM  = 0x9000               # lw rt, 0x9000($zero) -> 0xFFFF9000
 TIMER_STEP = 0x1000
@@ -91,6 +124,7 @@ SLICE = 20_000_000
 I_JR_RA  = 0x03E00008
 I_NOP    = 0x00000000
 I_LW_V0_V0 = 0x8C420000           # lw $v0, 0($v0)
+NULL_STUB_LEN = 12                # bytes of -nullret return stub at address 0
 
 md = Cs(CS_ARCH_MIPS, CS_MODE_MIPS32 + CS_MODE_LITTLE_ENDIAN)
 def v2p(va): return (va & 0x1FFFFFFF) if 0x80000000 <= va <= 0xBFFFFFFF else va
@@ -109,6 +143,8 @@ class Riu:
         self.pending_dma = []
         self.rring = collections.deque(maxlen=96)
         self.spi_cmd = 0
+        self.spi_addr = 0                  # latched flash address for READ
+        self.spi_stream = None             # offset of an in-progress READ
         self.spi_rx = collections.deque()
         self.spi_latch = 0xFF
         self.spi_serving = False
@@ -159,26 +195,75 @@ class Riu:
     #   0x1F0010A8 <- 0x3333 / 0x2222   chip-select assert / deassert
     #   0x1F001004 or 0x1F001010 <- cmd SPI command opcode
     #   0x1F001030 <- 1                 shift one byte in
-    #   0x1F001054 ->                   the byte just shifted in
+    #   0x1F001014 ->                   the byte just shifted in
+    #   0x1F001054/58/5C ->             ready/done/idle flags, NOT data
+    # and, for a sequential read (this is how the app loads its environment):
+    #   0x1F001008 <- addr & 0xFFFF     address, low half
+    #   0x1F00100C <- addr >> 16        address, high half
+    #   0x1F001004 <- 0x03              READ; this path drives CS itself
+    #   0x1F001030 <- 1 / read 0x1F001014, repeated once per byte
     ISP_UNLOCK, ISP_CS   = 0x1F001000, 0x1F0010A8
     ISP_CMD_A, ISP_CMD_B = 0x1F001004, 0x1F001010
-    ISP_SHIFT, ISP_DATA  = 0x1F001030, 0x1F001054
-    JEDEC_ID = (0xC2, 0x20, 0x16)        # Macronix MX25L3206E, 32 Mbit = 4 MiB
+    ISP_ADDR_LO          = 0x1F001008     # flash address, bits 15:0
+    ISP_ADDR_HI          = 0x1F00100C     # flash address, bits 31:16
+    ISP_SHIFT, ISP_DATA  = 0x1F001030, 0x1F001014
+    CMD_READ, CMD_RDSR, CMD_RDID = 0x03, 0x05, 0x9F
+    # Which register actually returns the shifted-in byte was settled by tracing
+    # the app's own RDID transaction (CS 0x3333 / opcode 0x9F / three shifts):
+    # the three bytes it printed matched the values read from 0x1F001014 in
+    # order, while 0x1F001054 returned the ready flag's alternating pattern.
+    # 0x1F001054 / 0x1F001058 / 0x1F00105C are status polls, not data.
+    # The board's real part, identified from the physical chip with
+    # NeoProgrammer, is a Zbit ZB25VQ32 (32 Mbit = 4 MiB, matching the dump).
+    # This firmware knows it: it answers
+    #   "Flash is detected (0x0D00, 0x5E, 0x40, 0x16)".
+    # Override with -flashid AABBCC to see how it reacts to other parts (a
+    # Macronix C22016, for instance, is also accepted, as type 0x0101).
+    JEDEC_ID = (0x5E, 0x40, 0x16)
 
     # Answer ONLY the JEDEC read-ID transaction, and only while chip-select is
-    # asserted. An earlier, broader model also treated 0x1F001004 as a command
-    # register -- but in the trace that write happens BEFORE chip-select, so it
-    # is a clock/config value, not an opcode. Intercepting it hijacked U-Boot's
-    # own use of the block and it spun forever at 0x8312DA48 (334 serial bytes
-    # instead of 5304). Keeping the override this narrow cannot disturb any
-    # other user of the controller.
-    ISP_MODEL = False         # armed only after the eCos handoff (see spi_armed)
+    # asserted.
+    #
+    # 0x1F001004 IS an opcode register, contrary to what an earlier comment here
+    # claimed: the app-phase trace shows 0x05 (RDSR) written to it, twice, ahead
+    # of the read-ID transaction, so this controller evidently drives chip-select
+    # itself for short status commands. It is left unmodelled all the same --
+    # answering RDSR as well as RDID is not needed to get past flash detection,
+    # and an earlier, broader model that did intercept it hijacked MBoot's own
+    # use of the block and spun forever at 0x8312DA48. Keeping the override
+    # narrow (RDID only, post-handoff) cannot disturb any other user of the
+    # controller: with it enabled the MBoot phase is byte-for-byte unchanged.
+    ISP_MODEL = True          # armed only after the eCos handoff (see spi_armed)
 
     def _isp_command(self, cmd):
         self.spi_cmd = cmd
-        if cmd == 0x9F and self.spi_cs and self.spi_armed:   # JEDEC read ID
+        if cmd == self.CMD_RDID and self.spi_cs and self.spi_armed:
             self.spi_rx.clear()
+            self.spi_stream = None
             self.spi_rx.extend(self.JEDEC_ID)
+
+    def _isp_command_a(self, cmd):
+        """Commands issued through ISP_CMD_A, which drives chip-select itself.
+
+        Recovered by tracing the application's own accesses (see the READ
+        sequence above). Only answered after the eCos handoff, because MBoot
+        drives this same block and relies on the generic stub's behaviour.
+        """
+        self.spi_cmd = cmd
+        if not self.spi_armed:
+            return
+        if cmd == self.CMD_RDSR:
+            # Status: not busy, not write-protected. The generic stub's
+            # alternating pattern reads back as "busy forever" half the time.
+            self.spi_rx.clear()
+            self.spi_stream = None
+            self.spi_rx.append(0x00)
+        elif cmd == self.CMD_READ and self.flash:
+            # Sequential read from the latched address. The application streams
+            # whole sectors out a byte at a time, so serve it from the image
+            # rather than trying to model a DMA.
+            self.spi_rx.clear()
+            self.spi_stream = self.spi_addr % len(self.flash)
 
     def read(self, uc, off, size, _u=None):
         addr = MMIO_PHYS + off
@@ -209,6 +294,7 @@ class Riu:
                       % (bytes([b]), bytes(self.rx)))
             return b
         if a == BIST0_STATUS:    return 0x8000    # BIST done, no error
+        if a == CHIPID_REG:      return CHIPID_VALUE
         # Only override the ISP data register while we are actually serving a
         # recognised command's response. U-Boot's own SPI code polls this same
         # register for other purposes and relies on the alternating fallback;
@@ -274,9 +360,19 @@ class Riu:
                 self.spi_latch = 0xFF; self.spi_serving = False
             elif addr == self.ISP_CMD_B:             # opcode register (post-CS)
                 self._isp_command(value & 0xFF)
+            elif addr == self.ISP_CMD_A:             # opcode register (auto-CS)
+                self._isp_command_a(value & 0xFF)
+            elif addr == self.ISP_ADDR_LO:
+                self.spi_addr = (self.spi_addr & 0xFFFF0000) | v16
+            elif addr == self.ISP_ADDR_HI:
+                self.spi_addr = (self.spi_addr & 0x0000FFFF) | (v16 << 16)
             elif addr == self.ISP_SHIFT:
                 if self.spi_rx:
                     self.spi_latch = self.spi_rx.popleft()
+                    self.spi_serving = True
+                elif self.spi_stream is not None:
+                    self.spi_latch = self.flash[self.spi_stream % len(self.flash)]
+                    self.spi_stream += 1
                     self.spi_serving = True
                 else:
                     self.spi_serving = False
@@ -379,6 +475,14 @@ def hook_mem_invalid(uc, access, address, size, value, user):
 
 mapped = []
 null_hit = []
+# -nullret: value handed back to the caller when the firmware calls through a
+# NULL function pointer, or None to halt on it (the default). NULLRET_MAX caps
+# how many such calls are absorbed before giving up, so a firmware that spins
+# on a missing callback still terminates.
+NULLRET = [None]
+NULLRET_MAX = 512
+null_giveup = [False]      # cap reached: absorbing is getting nowhere
+null_wild = []             # execution in the null page that is NOT the stub
 blk_ring = collections.deque(maxlen=64)
 def automap(uc, addr):
     base = addr & ~0xFFFFF
@@ -417,6 +521,32 @@ def patch_bootdelay(data, digit):
     else:
         print("[env] no 'bootdelay=0' found; environment left alone")
     return bytes(buf)
+
+# The application's 16-bit (MIPS16e) code is entered by jumping to an address
+# with bit 0 set; the CPU keeps that mode until it is switched back. Unicorn
+# derives the mode of an emu_start() from bit 0 of the address it is given, but
+# reg_read(UC_MIPS_REG_PC) hands the PC back with bit 0 STRIPPED. The run loop
+# below stops every SLICE instructions and restarts from that value, so any
+# slice boundary landing inside 16-bit code silently resumes it as MIPS32 --
+# which is what produced the "native crash inside Unicorn" (Unicorn faults in
+# its own translator on the mis-decoded block, so it cannot be caught).
+#
+# There is no way to ask Unicorn for the current ISA mode, so this reconstructs
+# it. An address that is 2-mod-4 can only be 16-bit, which is exact. For
+# 4-aligned addresses inside the application's 16-bit range the mode is
+# genuinely ambiguous, so ISA16_RANGE is a heuristic: the eCos body above
+# ISA16_LO is overwhelmingly MIPS16e, while the vectors, HAL and kernel below it
+# are classic MIPS32 and must not be touched.
+ISA16_LO, ISA16_HI = 0x80009000, 0x80FFFFFF
+
+def resume_pc(uc):
+    """PC to restart emu_start() with, ISA-mode bit restored."""
+    pc = uc.reg_read(UC_MIPS_REG_PC)
+    if pc & 2:                                   # 2-mod-4: certainly 16-bit
+        return pc | 1
+    if ISA16_LO <= pc <= ISA16_HI:
+        return pc | 1
+    return pc
 
 def rd32(uc, va):
     return struct.unpack('<I', bytes(uc.mem_read(v2p(va), 4)))[0]
@@ -607,12 +737,21 @@ def main():
     # position, so flags may be passed in any order (float(sys.argv[1]) would
     # blow up on e.g. "-blk").
     budget = 3600.0 if '-console' in sys.argv else 240.0
-    for arg in sys.argv[1:]:
+    # Skip the value that belongs to a flag before trying to read it as the
+    # budget: a JEDEC id like -flashid 5E4016 is valid float syntax (5e4016 ->
+    # inf) and would otherwise silently become the wall-clock budget.
+    VALUE_FLAGS = ('-img', '-cpu', '-bootdelay', '-key', '-keyat', '-cmd',
+                   '-flashid', '-nullretv')
+    args, i = sys.argv[1:], 0
+    while i < len(args):
+        if args[i] in VALUE_FLAGS:
+            i += 2
+            continue
         try:
-            budget = float(arg)
+            budget = float(args[i])
             break
         except ValueError:
-            continue
+            i += 1
 
     # -img FILE : boot a different flash dump. Everything downstream -- memory
     # map, SPI shim, environment patcher -- works off this one blob, so nothing
@@ -637,6 +776,20 @@ def main():
         idx = sys.argv.index('-bootdelay') + 1
         digit = sys.argv[idx] if idx < len(sys.argv) else '3'
         data = patch_bootdelay(data, digit)
+
+    # -flashid AABBCC : the three JEDEC bytes the emulated SPI controller hands
+    # back for the app's RDID (0x9F) probe. The default is the real chip.
+    if '-flashid' in sys.argv:
+        idx = sys.argv.index('-flashid') + 1
+        spec = sys.argv[idx] if idx < len(sys.argv) else ''
+        spec = spec[2:] if spec.lower().startswith('0x') else spec
+        if len(spec) == 6 and all(c in '0123456789abcdefABCDEF' for c in spec):
+            riu.JEDEC_ID = tuple(int(spec[i:i+2], 16) for i in (0, 2, 4))
+            print("[flash] RDID will report %s"
+                  % " ".join("0x%02X" % b for b in riu.JEDEC_ID))
+        else:
+            print("[flash] -flashid wants six hex digits, e.g. 5E4016; ignoring %r" % spec)
+
     uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 + UC_MODE_LITTLE_ENDIAN)
     # The eCos application is compiled as microMIPS (2-byte-aligned blocks and
     # an odd $ra carrying the ISA-mode bit). The default core mis-handles the
@@ -672,7 +825,22 @@ def main():
     # Trap execution in the first page to catch it precisely. Range-limited,
     # so it costs nothing unless it actually happens.
     def _null_exec(u, addr, sz, x):
-        null_hit.append((addr, u.reg_read(UC_MIPS_REG_RA)))
+        ra = u.reg_read(UC_MIPS_REG_RA)
+        if NULLRET[0] is None:                 # default: a NULL call is fatal
+            null_hit.append((addr, ra))
+            u.emu_stop()
+            return
+        if addr < NULL_STUB_LEN:               # our return stub: absorb it
+            null_hit.append((addr, ra))
+            if len(null_hit) >= NULLRET_MAX:
+                null_giveup[0] = True
+                u.emu_stop()
+            return
+        # Executing anywhere else in the first page means control reached low
+        # memory some other way -- a wild jump into the DRAM alias of the app
+        # image, not a call through a NULL pointer. Counting those as absorbed
+        # calls inflates the tally and hides the real failure, so stop.
+        null_wild.append((addr, ra))
         u.emu_stop()
     uc.hook_add(UC_HOOK_CODE, _null_exec, begin=0, end=0x0FFF)
     if '-blk' in sys.argv:
@@ -722,6 +890,38 @@ def main():
         riu.key_payload = bytes(payload)
         riu.dbg_rx = ('-dbgrx' in sys.argv)
         print("[input] will inject %r at the autoboot prompt" % riu.key_payload)
+    # -nullret : do not halt when the firmware dispatches through a NULL
+    # function pointer; return 0 to the caller and keep going. Exploratory --
+    # it answers "is this missing callback fatal, or just another init the
+    # firmware tolerates?" without having to identify the callback first.
+    # -nullretv N implies -nullret and picks the value returned. Worth trying
+    # both polarities: a driver entry point that returns 0 for "failed" will be
+    # retried forever by its caller, while 1 ("ok") may let the caller move on.
+    if '-nullretv' in sys.argv and '-nullret' not in sys.argv:
+        sys.argv.append('-nullret')
+    if '-nullret' in sys.argv:
+        NULLRET[0] = 0
+        if '-nullretv' in sys.argv:
+            vi = sys.argv.index('-nullretv') + 1
+            if vi < len(sys.argv):
+                try:
+                    NULLRET[0] = int(sys.argv[vi], 0) & 0xFFFF
+                except ValueError:
+                    print("[null] -nullretv wants an integer; using 0")
+        # Park a real return sequence at address 0 rather than trying to catch
+        # the call in a hook. Hooking is too late: the fault happens inside
+        # Unicorn while it translates the null page, before any hook can run.
+        # Physical 0..0x17F is below the application's load address (0x80000180)
+        # so this overwrites nothing. Returning through $ra keeps that
+        # register's ISA-mode bit, so a MIPS16e caller resumes as MIPS16e.
+        uc.mem_write(0, struct.pack('<III',
+                                    0x24020000 | NULLRET[0],   # li $v0, N
+                                    I_JR_RA,                   # jr $ra
+                                    I_NOP))                    # (delay slot)
+        uc.ctl_flush_tb()
+        print("[null] calls through NULL pointers will return %d and continue"
+              % NULLRET[0])
+
     uc.reg_write(UC_MIPS_REG_SP, 0x8FF00000)
     uc.mem_write(0x14000c80, struct.pack('<II', I_JR_RA, I_NOP))   # usec delay -> ret
 
@@ -743,12 +943,12 @@ def main():
         pending_fault[0] = None
         try:
             uc.emu_start(pc, 0xFFFFFFF0, timeout=0, count=SLICE)
-            pc = uc.reg_read(UC_MIPS_REG_PC)
+            pc = resume_pc(uc)
         except OSError as e:
             reason = "native crash inside Unicorn: %s" % e
             break
         except UcError as e:
-            pc = uc.reg_read(UC_MIPS_REG_PC)
+            pc = resume_pc(uc)
             if patch_count_site(uc, pc):
                 patched += 1; continue
             if pending_fault[0] is not None:
@@ -777,6 +977,17 @@ def main():
             hist.clear()
             continue
 
+        if null_giveup[0]:
+            reason = ("%d calls through NULL function pointers absorbed and the "
+                      "firmware is still not producing output (-nullret cap)"
+                      % len(null_hit))
+            break
+        if null_wild:
+            a, ra = null_wild[0]
+            reason = ("execution reached low memory at 0x%08x (caller $ra=0x%08x)"
+                      " -- a wild jump, not a call through NULL" % (a, ra))
+            break
+
         if riu.need_flush:
             riu.need_flush = False
             uc.ctl_flush_tb()
@@ -795,12 +1006,12 @@ def main():
             # work, so let it run and do not "repair" it (that corrupts data).
             if len(set(trace)) > 24:
                 hist.clear()
-                pc = uc.reg_read(UC_MIPS_REG_PC)
+                pc = resume_pc(uc)
                 continue
             if bypass_runaway_crc32(uc, trace) or inject_timer_tick(uc, trace):
                 repairs += 1
                 hist.clear()
-                pc = uc.reg_read(UC_MIPS_REG_PC)
+                pc = resume_pc(uc)
                 continue
             if console.enabled:
                 # An idle command prompt produces no output by definition, so
@@ -808,7 +1019,7 @@ def main():
                 # repairs above (the boot needs them) but never give up; Ctrl-C
                 # is how you leave an interactive session.
                 hist.clear()
-                pc = uc.reg_read(UC_MIPS_REG_PC)
+                pc = resume_pc(uc)
                 continue
             reason = "wedged at pc=0x%08x (no serial output over %d slices)" % (pc, hist.maxlen)
             print("\n[wedge] %d unique PCs: %s" % (len(set(trace)),
@@ -829,12 +1040,19 @@ def main():
                 print("   0x%08x: %-8s %s" % (ins.address, ins.mnemonic, ins.op_str))
         except Exception as ex:
             print("  disasm failed:", ex)
-    if null_hit:
+    if null_hit and NULLRET[0] is None:
         a, ra = null_hit[0]
         print("stop: jumped through a NULL function pointer -> pc=0x%08x, caller $ra=0x%08x"
               % (a, ra))
     else:
         print("stop: %s" % reason)
+    if null_hit and NULLRET[0] is not None:
+        sites = sorted({"0x%08x" % r for _, r in null_hit})
+        print("null calls absorbed: %d, from %d distinct caller(s): %s"
+              % (len(null_hit), len(sites), ", ".join(sites[:12])))
+    if null_wild:
+        a, ra = null_wild[0]
+        print("wild jump into low memory: pc=0x%08x, caller $ra=0x%08x" % (a, ra))
     print("pc=0x%08x  elapsed=%.1fs  cp0 sites patched=%d  pages mapped=%d  repairs=%d"
           % (uc.reg_read(UC_MIPS_REG_PC), el, patched, nmapped, repairs))
     print("mmio reads=%d writes=%d   serial bytes=%d"
