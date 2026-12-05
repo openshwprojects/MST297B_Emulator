@@ -44,6 +44,16 @@ jobs:
       # fixed duration -- a run that ends early on the known microMIPS fault
       # stops there regardless -- so a generous value costs nothing on a
       # healthy boot and only buys headroom on a slow runner.
+      # --irq is deliberately NOT run here. It arms the synthetic eCos system
+      # tick, and unlike the other scenarios it never terminates on its own:
+      # the TSP driver retries its reset until the budget runs out, so it
+      # spends the whole 600s rather than finishing early. Adding it would take
+      # the job past the 30-minute timeout above. Run it locally instead:
+      #     python selftest.py 300 --hitkey --irq
+      # Its own check is structural (the -irq capture must strictly extend the
+      # normal one), so it does not need a fixed byte count and is not affected
+      # by how slow the runner is -- only by whether the budget is generous
+      # enough to get past the idle point at all.
       - name: Boot each image and check the UART log
         run: python -u selftest.py 600 --hitkey
 

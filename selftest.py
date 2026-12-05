@@ -53,13 +53,17 @@ whichever of these matches first:
     python selftest.py 120                 shorter wall-clock budget per run
     python selftest.py --img other.bin     just that image (repeatable)
     python selftest.py --hitkey            also do the Enter-at-autoboot run
+    python selftest.py 300 --irq           also do the synthetic-tick run
     python selftest.py --list              show the plan, run nothing
 """
+import ast
 import glob
+import io
 import os
 import sys
 
-from demo_common import HERE, first_difference, passthrough_args, run, seconds_from_argv
+from demo_common import (HERE, VALUE_FLAGS, first_difference, passthrough_args,
+                         run, seconds_from_argv)
 
 # ---------------------------------------------------------------------------
 # What a good boot looks like.
@@ -125,7 +129,22 @@ GENERIC_HITKEY = COMMON_BOOT + [
     "Environment size:",                      # ...and ran to completion
 ]
 
-GENERIC = {"normal": GENERIC_NORMAL, "hitkey": GENERIC_HITKEY}
+# -irq run: the synthetic eCos system tick is armed, so the boot continues past
+# the idle loop. The capture is a strict byte-for-byte EXTENSION of the normal
+# one, so the whole normal list applies unchanged.
+#
+# Only ONE string may be added. The tick gains exactly four distinct lines and
+# three of them -- "can't reset", "port 0 hcd not allocated!!!" and "Reset TSP
+# CPU fail" -- are error-branch prints whose success twins are still in the
+# image. Requiring those would be the MDrv_SYS_GetChipID trap for a third time;
+# they go in KNOWN_REMAINING instead. "[FUNC MApi_DB_DFT_GetPCHIntf_CT]" is an
+# unconditional entry trace in a function with no branch in it, so it is the one
+# line in the tail that says "execution got here" rather than "something failed".
+GENERIC_IRQ = GENERIC_NORMAL + [
+    "[FUNC MApi_DB_DFT_GetPCHIntf_CT]",       # reached the DB/DFT path past idle
+]
+
+GENERIC = {"normal": GENERIC_NORMAL, "hitkey": GENERIC_HITKEY, "irq": GENERIC_IRQ}
 
 # ---------------------------------------------------------------------------
 # Strings that must NEVER appear. Each marks a bug that has already been fixed;
@@ -170,7 +189,8 @@ FORBIDDEN_HITKEY = FORBIDDEN_COMMON + [
     "Unknown command 'printenv'",             # -cmd injection or cmd_tbl_t regressed
 ]
 
-FORBIDDEN = {"normal": FORBIDDEN_NORMAL, "hitkey": FORBIDDEN_HITKEY}
+FORBIDDEN = {"normal": FORBIDDEN_NORMAL, "hitkey": FORBIDDEN_HITKEY,
+             "irq": FORBIDDEN_NORMAL}
 
 # ---------------------------------------------------------------------------
 # Failures that are STILL PRESENT. Neither required nor forbidden -- reported
@@ -206,8 +226,19 @@ KNOWN_REMAINING_NORMAL = KNOWN_REMAINING_COMMON + [
     ("Wrong Dolby Version", 1),               # auth sub-check still fails
 ]
 
+# The -irq tail. All three are failures, which is precisely why they are here
+# and not in the required list. The "Reset TSP CPU fail" count is wall-clock
+# dependent (126 to 1130 observed) because the driver retries until the budget
+# runs out, so its expected count is nominal and only "gone" is meaningful.
+KNOWN_REMAINING_IRQ = KNOWN_REMAINING_NORMAL + [
+    ("can't reset", 1),                       # USB host controller reset failed
+    ("port 0 hcd not allocated!!!", 1),       # ...so no host controller exists
+    ("Reset TSP CPU fail", 1),                # TSP block is not modelled; retries
+]
+
 KNOWN_REMAINING = {"normal": KNOWN_REMAINING_NORMAL,
-                   "hitkey": KNOWN_REMAINING_COMMON}
+                   "hitkey": KNOWN_REMAINING_COMMON,
+                   "irq": KNOWN_REMAINING_IRQ}
 
 # ---------------------------------------------------------------------------
 # Stage transitions whose first occurrences must appear in this order. A curated
@@ -247,7 +278,11 @@ ORDERED_HITKEY = [
     "Environment size:",
 ]
 
-ORDERED = {"normal": ORDERED_NORMAL, "hitkey": ORDERED_HITKEY}
+ORDERED_IRQ = ORDERED_NORMAL + [
+    "[FUNC MApi_DB_DFT_GetPCHIntf_CT]",       # strictly after everything above
+]
+
+ORDERED = {"normal": ORDERED_NORMAL, "hitkey": ORDERED_HITKEY, "irq": ORDERED_IRQ}
 
 # ---------------------------------------------------------------------------
 # How the run ended. demo_common.run() strips the "stop: " prefix.
@@ -263,22 +298,37 @@ FATAL_STOPS = (
 # Guest-level stops that are fine, matched as a prefix. Widen deliberately.
 ALLOWED_STOPS = {
     "normal": (
-        "jumped through a NULL function pointer",   # today's stop
+        "eCos is idle",                             # today's stop: the tick is missing
+        "jumped through a NULL function pointer",
         "execution reached low memory at",          # -nullret variant
-        "wedged at pc=",                            # if the app reaches an idle loop
+        "wedged at pc=",
         "calls through NULL function pointers absorbed",
     ),
     "hitkey": (
         "wedged at pc=",                            # today: idle at the shell prompt
         "wall-clock budget exhausted",              # also idle, just noticed later
     ),
+    "irq": (
+        # A healthy -irq run never terminates by itself: the TSP driver retries
+        # its reset until the budget runs out. For every other scenario that
+        # would mean truncation, which is why this is per-scenario.
+        "wall-clock budget exhausted",
+    ),
+}
+
+# Stop reasons that FAIL a given scenario. This is what actually proves -irq
+# worked: without a tick the boot parks in the eCos idle loop, so seeing that
+# stop reason under -irq means the tick never fired. It has the right polarity --
+# it cannot be satisfied by the boot merely failing somewhere else.
+FORBIDDEN_STOPS = {
+    "irq": ("eCos is idle",),
 }
 
 # Coarse tripwire only -- a floor, never an equality, because a correctness fix
 # usually makes the log shorter. Measured: stripping every currently-known
 # failure line would leave ~2422 (normal) / ~2293 (hitkey) bytes, and these sit
 # ~18% below that. A -noflash dead-end produces 1928 and trips the floor.
-MIN_BYTES = {"normal": 2000, "hitkey": 1800}
+MIN_BYTES = {"normal": 2000, "hitkey": 1800, "irq": 5950}
 
 # Informational only. The emulator is fully deterministic -- four runs of the
 # same command produce byte-identical logs -- so drift means something really
@@ -315,15 +365,30 @@ MANTA_HITKEY = GENERIC_HITKEY + [
     "info_exchange=spi",
 ]
 
+# The -irq run is the normal run plus the one safe post-idle marker; every
+# image-specific string from the normal list still applies, because the capture
+# is a strict extension of it.
+MANTA_IRQ = MANTA_NORMAL + [
+    "[FUNC MApi_DB_DFT_GetPCHIntf_CT]",       # reached the DB/DFT path past idle
+]
+
 EXPECT = {
-    "Manta_DVBT2_DVBT018.bin": {"normal": MANTA_NORMAL, "hitkey": MANTA_HITKEY},
+    "Manta_DVBT2_DVBT018.bin": {"normal": MANTA_NORMAL, "hitkey": MANTA_HITKEY,
+                                "irq": MANTA_IRQ},
 }
 
 SCENARIOS = {
     # scenario  emulator flags -- "normal" adds nothing, as run_normal.py does
     "normal": [],
     "hitkey": ["-hitkey", "-key", "0x0d", "-cmd", "printenv"],
+    "irq": ["-irq"],
 }
+
+# -irq needs to reach roughly 1.01x the point a default boot reaches, because
+# the new output starts immediately after the old frontier. Below this the run
+# is simply truncated and fails on the missing required string, which is a clean
+# but unhelpful failure -- so warn instead of letting it look like a regression.
+IRQ_MIN_SECONDS = 300
 
 
 def parse_expect_file(path):
@@ -413,7 +478,7 @@ def check_order(log, spine):
 
 def check_stop(stop, scenario):
     """(fatal?, recognised?) for the run's stop reason."""
-    for f in FATAL_STOPS:
+    for f in FATAL_STOPS + FORBIDDEN_STOPS.get(scenario, ()):
         if f in stop:
             return True, True
     for ok in ALLOWED_STOPS.get(scenario, ()):
@@ -474,8 +539,12 @@ def report(image, scenario, wanted, source, log, stop, log_name, injected):
     if disorder:
         failures.append("%d stage(s) out of order" % len(disorder))
     if fatal:
-        failures.append("fatal stop reason")
-        print("     [!] FATAL: the emulator itself failed, not the guest")
+        failures.append("unacceptable stop reason")
+        if any(f in stop for f in FORBIDDEN_STOPS.get(scenario, ())):
+            print("     [!] this stop reason is not allowed for the %r scenario"
+                  % scenario)
+        else:
+            print("     [!] FATAL: the emulator itself failed, not the guest")
     elif not recognised:
         print("     [?] unrecognised stop reason -- not a failure, but check it "
               "and add it to ALLOWED_STOPS[%r] if it is expected" % scenario)
@@ -511,6 +580,29 @@ def report(image, scenario, wanted, source, log, stop, log_name, injected):
     return failures
 
 
+def emulator_value_flags():
+    """mst297b_emu.py's own VALUE_FLAGS, read without importing it.
+
+    Importing the emulator has side effects -- it constructs Riu(), which opens
+    (and truncates) serial.log -- so the tuple is lifted out of the source with
+    ast instead of by import.
+    """
+    try:
+        src = io.open(os.path.join(HERE, "mst297b_emu.py"), encoding="utf-8").read()
+        tree = ast.parse(src)
+    except (OSError, SyntaxError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == "VALUE_FLAGS":
+                    try:
+                        return tuple(ast.literal_eval(node.value))
+                    except ValueError:
+                        return None
+    return None
+
+
 def validate_strings():
     """Sanity-check the tables themselves before booting anything.
 
@@ -518,7 +610,20 @@ def validate_strings():
     bookkeeping mistake that would otherwise show up as a confusing run failure.
     """
     problems = []
-    for scenario in ("normal", "hitkey"):
+    # The demo runner and the emulator each keep their own list of flags that
+    # take a value. When they drift the value is dropped by one and then read as
+    # the wall-clock budget by the other -- and "-flashid 5E4016" parses as
+    # float('inf'), so the run never ends. Catch that here rather than in a
+    # three-minute boot.
+    emu_flags = emulator_value_flags()
+    if emu_flags is None:
+        problems.append("cannot read VALUE_FLAGS out of mst297b_emu.py")
+    elif set(emu_flags) != set(VALUE_FLAGS):
+        problems.append(
+            "VALUE_FLAGS drift: emulator has %s, demo_common has %s"
+            % (sorted(set(emu_flags) - set(VALUE_FLAGS)) or "nothing extra",
+               sorted(set(VALUE_FLAGS) - set(emu_flags)) or "nothing extra"))
+    for scenario in ("normal", "hitkey", "irq"):
         req = set(GENERIC.get(scenario, []))
         ban = set(FORBIDDEN.get(scenario, []))
         both = req & ban
@@ -554,7 +659,9 @@ def main():
             print("ERROR: image not found: %s" % i)
         return 2
 
-    scenarios = ["normal"] + (["hitkey"] if "--hitkey" in sys.argv else [])
+    scenarios = (["normal"]
+                 + (["hitkey"] if "--hitkey" in sys.argv else [])
+                 + (["irq"] if "--irq" in sys.argv else []))
     seconds = seconds_from_argv(240)   # per emulator run
     extra = passthrough_args()          # -cpu MODEL, -blk, -bootdelay N, ...
 
@@ -581,6 +688,11 @@ def main():
             strings = applicable(wanted.get(scenario, []), extra)
             log_name = "selftest_%s_%s.log" % (stem, scenario)
             args = ["-img", image] + SCENARIOS[scenario] + extra
+            if scenario == "irq" and seconds < IRQ_MIN_SECONDS:
+                print("  [i] --irq with only %.0fs: the new output starts just "
+                      "after the point a default boot reaches, so anything under "
+                      "%ds is likely to be cut off before it appears\n"
+                      % (seconds, IRQ_MIN_SECONDS))
             log, stop, injected = run(args, log_name, seconds=seconds)
             logs[(image, scenario)] = log
             if not strings:
@@ -601,6 +713,31 @@ def main():
         # is pressed, so they must be byte-identical at least up to the autoboot
         # prompt. Catches scenario-flag leakage and pre-prompt non-determinism
         # without pinning an exact offset.
+        # -irq must produce a STRICT byte-for-byte EXTENSION of the normal
+        # capture. That single check carries the scenario: it proves both that
+        # arming the tick perturbed nothing before the idle point, and that the
+        # boot then went further. It is self-calibrating, so unlike a byte count
+        # or an md5 it cannot go stale when the emulator improves.
+        n, q = logs.get((image, "normal")), logs.get((image, "irq"))
+        if n and q:
+            if not q.startswith(n):
+                at = first_difference(n, q)
+                print("  [!] the -irq capture is NOT an extension of the normal "
+                      "one; they diverge at byte %s -- arming the tick changed "
+                      "the boot before the idle point" % at)
+                verdicts.append((os.path.basename(image), "irq-prefix",
+                                 ["irq capture diverges from normal"]))
+            elif len(q) <= len(n):
+                print("  [!] the -irq capture is no longer than the normal one "
+                      "(%d vs %d bytes): the tick did not advance the boot"
+                      % (len(q), len(n)))
+                verdicts.append((os.path.basename(image), "irq-prefix",
+                                 ["irq capture did not extend normal"]))
+            else:
+                print("  cross-scenario: -irq extends the normal capture by %d "
+                      "bytes (%d -> %d)" % (len(q) - len(n), len(n), len(q)))
+            print()
+
         a, b = logs.get((image, "normal")), logs.get((image, "hitkey"))
         if a and b:
             at = first_difference(a, b)
@@ -613,6 +750,12 @@ def main():
                 verdicts.append((os.path.basename(image), "cross-scenario",
                                  ["captures diverge before the autoboot prompt"]))
             print()
+
+    if not verdicts:
+        print("ERROR: nothing was actually checked -- every scenario was skipped.")
+        print("       (a flag such as -noflash disables the expectations, so the")
+        print("        run would otherwise report success having asserted nothing)")
+        return 2
 
     print("=" * 70)
     print("SUMMARY")

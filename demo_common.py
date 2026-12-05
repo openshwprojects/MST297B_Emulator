@@ -25,7 +25,7 @@ MILESTONES = [
     ("eCos driver init (Utopia)",   b"UtopiaInit"),
     ("SPI flash identified",        b"Flash is detected"),
     ("chip identity accepted",      b"Auth OK"),
-    ("transport-stream front end",  b"<FWTSP> : RASP from TSIF_RASP"),
+    ("transport-stream front end",  b"<FWTSP> : RASP from"),
     ("MsOS software timers up",     b"Init Software Timer ok"),
     ("USB host stack reached",      b"Init chip K5AP"),
 ]
@@ -34,6 +34,14 @@ MILESTONES = [
 # Emulator flags that consume the next argument. Listed once so both the
 # budget parser and the pass-through keep them together with their value --
 # otherwise "-bootdelay 3" would be read as a three-second run.
+# Must stay in step with mst297b_emu.py's own VALUE_FLAGS: this list decides
+# which argument the demo forwards WITH its value, and the emulator's decides
+# which it skips when looking for the wall-clock budget. When they drift, the
+# flag's value is dropped here and then read as the budget there -- and
+# "-flashid 5E4016" becomes float('inf'), so the run never terminates.
+# selftest.validate_strings() cross-checks the two lists on every invocation.
+# They are kept separate rather than imported because importing mst297b_emu has
+# side effects (it constructs Riu(), which opens serial.log).
 VALUE_FLAGS = ("-cpu", "-img", "-bootdelay", "-key", "-keyat", "-cmd",
                "-flashid", "-nullretv")
 
@@ -47,9 +55,13 @@ def seconds_from_argv(default=180):
             i += 2
             continue
         try:
-            return float(argv[i])
+            v = float(argv[i])
         except ValueError:
             i += 1
+            continue
+        if v > 0 and v == v and v != float('inf'):   # reject inf/nan/<=0
+            return v
+        i += 1
     return default
 
 
